@@ -1,0 +1,39 @@
+# Full-stack install on N servers at once, using your installer's provision script.
+#   ./fleet provision new-1,new-2
+# Per host (host_vars): server_id (required), ocserv_domain (when openconnect), protocols.
+- name: Provision VPN stack
+  hosts: "{{ target }}"
+  gather_facts: true
+  become: true
+  serial: "{{ batch | default('25%') }}"
+  max_fail_percentage: 20
+  pre_tasks:
+    - name: Required per-host values
+      ansible.builtin.assert:
+        that:
+          - server_id is defined
+          - ('openconnect' not in protocols) or (ocserv_domain is defined)
+        fail_msg: "Set server_id (and ocserv_domain for openconnect) in host_vars/{{ inventory_hostname }}.yml"
+  tasks:
+    - ansible.builtin.include_tasks: ../tasks/push_installer.yml
+
+    - name: Run provision script
+      ansible.builtin.include_tasks: ../tasks/detached_run.yml
+      vars:
+        run_name: provision
+        run_timeout: "{{ provision_timeout }}"
+        run_cmd: "{{ remote_installer_dir }}/{{ provision_script }} {{ provision_args }}"
+
+    - name: Verify the services that were asked for
+      ansible.builtin.shell: |
+        bad=""
+        {% if 'openconnect' in protocols %}systemctl is-active --quiet ocserv || bad="$bad ocserv"{% endif %}
+
+        {% if 'wireguard' in protocols %}systemctl is-active --quiet wg-quick@wg0 || bad="$bad wireguard"{% endif %}
+
+        {% if 'openvpn' in protocols %}systemctl list-units --no-legend --state=active 'openvpn*' | grep -q . || bad="$bad openvpn"{% endif %}
+
+        {% if 'dns' in protocols %}systemctl is-active --quiet dnsmasq || bad="$bad dnsmasq"{% endif %}
+
+        [ -z "$bad" ] && echo "all active" || { echo "NOT active:$bad"; exit 1; }
+      changed_when: false

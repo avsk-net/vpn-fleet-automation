@@ -1,0 +1,26 @@
+# Inputs: run_cmd (string), run_name (short id), run_timeout (seconds, default 1800)
+# - async: Ansible daemonises the job, so a dropped SSH session / closed laptop does not kill it
+# - flock: two runs of the same job on one server cannot overlap
+# - tee:   full log stays on the server in /var/log/fleet/
+- name: "{{ run_name }}: start (detached)"
+  ansible.builtin.shell: |
+    set -o pipefail
+    mkdir -p /var/log/fleet
+    LOG=/var/log/fleet/{{ run_name }}-$(date +%Y%m%d-%H%M%S).log
+    echo "log: $LOG"
+    flock -n /run/fleet-{{ run_name }}.lock bash -c {{ run_cmd | quote }} 2>&1 | tee "$LOG"
+  args: { executable: /bin/bash }
+  async: "{{ run_timeout | default(1800) }}"
+  poll: 15
+  register: run_result
+  failed_when: false
+  changed_when: true
+
+- name: "{{ run_name }}: output (last 40 lines)"
+  ansible.builtin.debug:
+    msg: "{{ (run_result.stdout_lines | default([]))[-40:] | map('regex_replace', '\\x1b\\[[0-9;]*m', '') | list }}"
+
+- name: "{{ run_name }}: fail if it failed"
+  ansible.builtin.fail:
+    msg: "{{ run_name }} exited {{ run_result.rc | default('?') }} (lock busy = another run in progress). Server log path is in the output above."
+  when: run_result.rc | default(1) != 0

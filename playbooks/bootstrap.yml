@@ -1,0 +1,22 @@
+# New (or never-managed) server: install the fleet SSH key so every later run is key-based.
+#   ./fleet bootstrap newhost --ask-pass        (first contact with the root password)
+- name: Bootstrap
+  hosts: "{{ target }}"
+  gather_facts: false
+  vars:
+    fleet_pubkey: "{{ lookup('file', lookup('env', 'FLEET_SSH_PUBKEY') | default('~/.ssh/fleet_ed25519.pub', true)) }}"
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection: { timeout: 60 }
+    - name: Python present (Ubuntu/Debian minimal images)
+      ansible.builtin.raw: command -v python3 || (apt-get update -qq && apt-get install -y -qq python3)
+      changed_when: false
+      become: true
+    - name: Authorize fleet key for root
+      ansible.posix.authorized_key: { user: root, key: "{{ fleet_pubkey }}", state: present }
+      become: true
+    - name: Base tools the installers and playbooks rely on
+      ansible.builtin.package:
+        name: [unzip, jq, curl, util-linux, iptables]
+        state: present
+      become: true

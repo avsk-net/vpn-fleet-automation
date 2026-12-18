@@ -1,0 +1,7 @@
+out/
+logs/
+.venv/
+inventory/group_vars/all/vault.yml
+inventory/host_vars/*.yml
+!inventory/host_vars/*.example
+*.retry

@@ -1,0 +1,58 @@
+# READ-ONLY fleet health: services, sing-box doctor, cert expiry, load, disk, users.
+#   ./fleet health [limit]      -> table + out/health.csv (+ Telegram if FLEET_TG_* set)
+- name: Health
+  hosts: "{{ target | default('vpn') }}"
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Check
+      ansible.builtin.shell: |
+        issues=""
+        for s in {{ health_services | join(" ") }}; do
+          systemctl is-enabled --quiet $s 2>/dev/null && ! systemctl is-active --quiet $s && issues="$issues $s-down"
+        done
+        for u in $(systemctl list-unit-files --no-legend 'wg-quick@*' 'openvpn*@*' | awk '$2=="enabled"{print $1}'); do
+          systemctl is-active --quiet $u || issues="$issues ${u%.service}-down"; done
+        c=$(awk -F= '/^server-cert/{gsub(/ /,"",$2);print $2}' /etc/ocserv/ocserv.conf 2>/dev/null | head -1)
+        days=""; [ -f "$c" ] && days=$(( ($(date -d "$(openssl x509 -enddate -noout -in $c | cut -d= -f2)" +%s) - $(date +%s)) / 86400 ))
+        [ -n "$days" ] && [ "$days" -lt 15 ] && issues="$issues cert-${days}d"
+        sb=""; [ -x {{ singbox_remote_dir }}/singbox-cli.sh ] && systemctl is-enabled --quiet sing-box 2>/dev/null && \
+          { bash {{ singbox_remote_dir }}/singbox-cli.sh doctor >/dev/null 2>&1 && sb=ok || { sb=FAIL; issues="$issues singbox-doctor"; }; }
+        disk=$(df --output=pcent / | tail -1 | tr -dc 0-9); [ "$disk" -gt 90 ] && issues="$issues disk-${disk}%"
+        load=$(cut -d' ' -f1 /proc/loadavg); cpu=$(nproc)
+        awk -v l=$load -v c=$cpu 'BEGIN{exit !(l>c*2)}' && issues="$issues load-$load"
+        users=$(occtl show users 2>/dev/null | tail -n +2 | wc -l)
+        issues="${issues# }"; echo "${issues:-OK}|$days|$sb|$disk|$load/$cpu|$users"
+      register: h
+      check_mode: false
+      changed_when: false
+    - ansible.builtin.set_fact:
+        hrow: "{{ h.stdout.split('|') }}"
+
+- name: Report
+  hosts: localhost
+  gather_facts: false
+  vars:
+    rows: "{{ groups['all'] | map('extract', hostvars) | selectattr('hrow', 'defined') | map(attribute='inventory_hostname') | list }}"
+  tasks:
+    - name: Write out/health.csv
+      ansible.builtin.copy:
+        dest: "{{ playbook_dir }}/../out/health.csv"
+        content: |
+          host,status,ocserv_cert_days,singbox_doctor,disk_pct,load,users
+          {% for h in rows %}{{ h }},{{ hostvars[h].hrow | join(',') }}
+          {% endfor %}
+    - name: Problems
+      ansible.builtin.set_fact:
+        problems: "{{ rows | map('extract', hostvars) | rejectattr('hrow.0', 'equalto', 'OK') | map(attribute='inventory_hostname') | list }}"
+    - ansible.builtin.debug:
+        msg: "{% for p in problems %}{{ p }}: {{ hostvars[p].hrow[0] }} | {% endfor %}{{ 'all OK' if not problems else '' }}"
+    - name: Telegram
+      when: problems | length > 0 and lookup('env', 'FLEET_TG_TOKEN') != ''
+      ansible.builtin.uri:
+        url: "https://api.telegram.org/bot{{ lookup('env', 'FLEET_TG_TOKEN') }}/sendMessage"
+        method: POST
+        body_format: json
+        body:
+          chat_id: "{{ lookup('env', 'FLEET_TG_CHAT') }}"
+          text: "Fleet health: {{ problems | length }} problem(s)\n{% for p in problems %}{{ p }}: {{ hostvars[p].hrow[0] }}\n{% endfor %}"

@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# fleet - one place to deploy and maintain every VPN server.
+# Wraps Ansible playbooks that drive your own installer bundle (see docs/INSTALLER-CONTRACT.md).
+# Every changing command: shows targets, asks to confirm, rolls out in batches, logs to logs/.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+for v in .venv ../.venv; do [ -x $v/bin/ansible-playbook ] && { export PATH="$(readlink -f $v/bin):$PATH"; break; }; done
+
+usage() { cat <<'U'
+Usage: ./fleet <command> <limit> [args] [--check] [--yes] [--batch N|N%] [-e k=v ...]
+
+  <limit>  vpn | has_singbox | has_ocserv | canary | test | 'vpn-ams-01,vpn-lon-01' | 'vpn-ams-*' | 'vpn:!vpn-par-01'
+
+Read-only
+  discover   [limit]                 detect services -> inventory/detected.yml + out/inventory.csv
+  health     [limit]                 services / sing-box doctor / cert days / disk / load -> out/health.csv
+  hosts      <limit>                 list hosts a limit matches
+
+Deploy
+  bootstrap  <limit> [--ask-pass]    install fleet SSH key + base tools on new servers
+  provision  <limit>                 run the installer's provision script (ocserv / wireguard / openvpn / dns)
+  singbox-install <limit>            install host_vars singbox_nodes that are missing
+
+Maintain
+  singbox    <limit> <subcommand..>  any sing-box CLI subcommand (rotate, set-mtu, set-obfs, doctor ...)
+  ocserv-port <limit> <port>         change ocserv port + nginx upstream + firewall, auto-rollback
+  fw-open    <limit> tcp|udp <port>  open a port (drop-in + live, no flush)
+  fw-close   <limit> tcp|udp <port>  close a port this tool opened
+  cert       <limit> [domain]        change the ocserv TLS certificate
+  run        <limit> '<command>'     shell command everywhere, in batches
+  script     <limit> <file> [args]   push + run a local script
+
+Every changing command asks for confirmation; --check previews without changing anything.
+U
+exit "${1:-0}"; }
+
+[ $# -lt 1 ] && usage 1
+cmd=$1; shift
+limit=""; [ $# -gt 0 ] && [[ $1 != -* ]] && { limit=$1; shift; }
+check=""; yes=""; extra=(); pos=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    --check) check="--check --diff";;
+    --yes|-y) yes=1;;
+    --batch) extra+=(-e "batch=$2"); shift;;
+    --ask-pass|-k) extra+=(-k);;
+    -e) extra+=(-e "$2"); shift;;
+    *) pos+=("$1");;
+  esac; shift
+done
+
+need_limit() { [ -n "$limit" ] || { echo "error: '$cmd' needs a <limit> (e.g. canary, has_singbox, vpn-ams-01)"; exit 1; }; }
+confirm() {
+  local n; n=$(ansible "$limit" --list-hosts 2>/dev/null | tail -n +2 | wc -l)
+  [ "$n" -gt 0 ] || { echo "No hosts match '$limit'"; exit 1; }
+  echo ">> $cmd on $n host(s) [$limit]: $(ansible "$limit" --list-hosts | tail -n +2 | tr -d ' ' | head -12 | paste -sd' ')$([ "$n" -gt 12 ] && echo ' ...')"
+  [ -n "$check" ] && { echo ">> CHECK MODE: nothing will be changed"; return; }
+  if ansible "$limit" --list-hosts 2>/dev/null | tail -n +2 | tr -d ' ' | grep -qxFf <(ansible infra --list-hosts 2>/dev/null | tail -n +2 | tr -d ' '); then
+    echo "!! target includes INFRA hosts"; fi
+  [ -n "$yes" ] || { read -r -p ">> proceed? [y/N] " a; [[ $a == y || $a == Y ]] || exit 1; }
+}
+play() {
+  local pb=$1; shift
+  mkdir -p logs out
+  local log="logs/$(date +%Y%m%d-%H%M%S)-${cmd}.log"
+  echo "# $(whoami)@$(hostname) $(date -Is) ./fleet $cmd $limit ${pos[*]:-}" > "$log"
+  ANSIBLE_LOG_PATH="$log" ansible-playbook "playbooks/$pb" -e "target=$limit" $check "${extra[@]}" "$@"
+  echo ">> log: $log"
+}
+
+case $cmd in
+  -h|--help|help) usage;;
+  hosts)     need_limit; ansible "$limit" --list-hosts;;
+  discover)  limit=${limit:-all}; play discover.yml;;
+  health)    limit=${limit:-vpn}; play health.yml;;
+  bootstrap) need_limit; confirm; play bootstrap.yml;;
+  provision) need_limit; confirm; play provision.yml;;
+  singbox-install) need_limit; confirm; play singbox.yml -e sb_mode=install;;
+  singbox)   need_limit; [ ${#pos[@]} -gt 0 ] || usage 1
+             case ${pos[0]} in list|show|show-master|params|status|doctor|version|show-sni-pool) yes=1;; esac
+             confirm; play singbox.yml -e sb_mode=cmd -e "$(python3 -c 'import json,sys;print(json.dumps({"sb_args":" ".join(sys.argv[1:])}))' "${pos[@]}")";;
+  ocserv-port) need_limit; [ ${#pos[@]} -eq 1 ] || usage 1; confirm; play ocserv_port.yml -e "ocserv_port=${pos[0]}";;
+  fw-open|fw-close) need_limit; [ ${#pos[@]} -eq 2 ] || usage 1; confirm
+             play firewall.yml -e "fw_action=${cmd#fw-}" -e "fw_proto=${pos[0]}" -e "fw_port=${pos[1]}";;
+  cert)      need_limit; confirm; if [ ${#pos[@]} -ge 1 ]; then play cert.yml -e "ocserv_domain=${pos[0]}"; else play cert.yml; fi;;
+  run)       need_limit; [ ${#pos[@]} -ge 1 ] || usage 1; confirm
+             play run.yml -e "$(python3 -c 'import json,sys;print(json.dumps({"run_command":sys.argv[1]}))' "${pos[*]}")";;
+  script)    need_limit; [ ${#pos[@]} -ge 1 ] || usage 1; f=$(readlink -f "${pos[0]}"); confirm
+             play run.yml -e "$(python3 -c 'import json,sys;print(json.dumps({"run_script":sys.argv[1],"run_args":" ".join(sys.argv[2:])}))' "$f" "${pos[@]:1}")";;
+  *) echo "unknown command: $cmd"; usage 1;;
+esac

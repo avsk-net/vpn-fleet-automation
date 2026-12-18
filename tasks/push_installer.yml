@@ -1,0 +1,30 @@
+# Ship the local installer bundle to the server, exactly as it is on disk.
+- name: Build installer bundle (once per run)
+  delegate_to: localhost
+  run_once: true
+  become: false
+  ansible.builtin.shell: |
+    set -e
+    test -d {{ installer_src | quote }}
+    mkdir -p {{ playbook_dir }}/../out
+    tar -C {{ installer_src | quote }} --exclude='*.bak-*' --exclude='.git' -czf {{ playbook_dir }}/../out/installer_bundle.tgz .
+    (git -C {{ installer_src | quote }} rev-parse --short HEAD 2>/dev/null || sha256sum {{ playbook_dir }}/../out/installer_bundle.tgz | cut -c1-12)
+  register: bundle
+  check_mode: false
+  changed_when: false
+
+- name: Installer dir
+  ansible.builtin.file: { path: "{{ remote_installer_dir }}", state: directory, mode: "0700" }
+
+- name: Ship + unpack installer (bundle {{ bundle.stdout }})
+  ansible.builtin.unarchive:
+    src: "{{ playbook_dir }}/../out/installer_bundle.tgz"
+    dest: "{{ remote_installer_dir }}"
+    owner: root
+    group: root
+
+- name: Make scripts executable, record bundle version on the server
+  ansible.builtin.shell: |
+    find {{ remote_installer_dir }} -name '*.sh' -exec chmod +x {} +
+    echo "{{ bundle.stdout }} $(date -u +%FT%TZ)" > {{ remote_installer_dir }}/.fleet-bundle
+  changed_when: false

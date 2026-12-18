@@ -1,0 +1,50 @@
+# Open/close extra ports via a drop-in that the firewall baseline script sources on every rebuild.
+#   ./fleet fw-open  <limit> tcp 8443
+#   ./fleet fw-close <limit> tcp 8443        (only ports this tool opened; the static baseline is untouched)
+- name: Firewall drop-in
+  hosts: "{{ target }}"
+  gather_facts: false
+  become: true
+  vars:
+    dropin: "{{ firewall_dropin_dir }}/60-fleet-extra.conf"
+    want: "{{ fw_action }}"   # open | close
+  tasks:
+    - name: Drop-in dir (older installs predate it)
+      ansible.builtin.file: { path: "{{ firewall_dropin_dir }}", state: directory, mode: '0755' }
+
+    - name: Current fleet ports
+      ansible.builtin.shell: "grep -oP '(?<=^#port ).*' {{ dropin }} 2>/dev/null || true"
+      register: cur
+      check_mode: false
+      changed_when: false
+    - name: Compute list
+      ansible.builtin.set_fact:
+        ports: >-
+          {{ (cur.stdout_lines | union([fw_proto ~ '/' ~ fw_port])) if want == 'open'
+             else (cur.stdout_lines | difference([fw_proto ~ '/' ~ fw_port])) }}
+    - name: Write drop-in
+      ansible.builtin.copy:
+        dest: "{{ dropin }}"
+        content: |
+          # managed by fleet (firewall.yml)
+          {% for p in ports | sort %}
+          #port {{ p }}
+          {% endfor %}
+          FW_TCP_PORTS="$FW_TCP_PORTS {{ ports | select('match', '^tcp/') | map('regex_replace', '^tcp/', '') | join(' ') }}"
+          FW_UDP_PORTS="$FW_UDP_PORTS {{ ports | select('match', '^udp/') | map('regex_replace', '^udp/', '') | join(' ') }}"
+    - name: Apply live (no flush)
+      ansible.builtin.shell: |
+        p={{ fw_proto }}; n={{ fw_port | int }}; did=""
+        {% if want == 'open' %}
+        iptables -C INPUT -p $p -m $p --dport $n -j ACCEPT 2>/dev/null || { iptables -I INPUT 3 -p $p -m $p --dport $n -j ACCEPT; did=1; }
+        {% else %}
+        while iptables -D INPUT -p $p -m $p --dport $n -j ACCEPT 2>/dev/null; do did=1; done
+        {% endif %}
+        [ -n "$did" ] && { iptables-save > /etc/iptables/rules.v4 2>/dev/null || service iptables save 2>/dev/null || true; echo changed; }
+        grep -qE -- "-p $p .*--dport $n -j ACCEPT" {{ firewall_baseline }} 2>/dev/null && echo "BASELINE" || true
+      register: live
+      changed_when: "'changed' in live.stdout"
+    - name: Baseline warning
+      when: "'BASELINE' in live.stdout and want == 'close'"
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }}: {{ fw_proto }}/{{ fw_port }} is opened by the firewall baseline - closed now, but it comes back on the next rebuild. Change the baseline if it must stay closed."

@@ -1,0 +1,7 @@
+# Copy to vpn-ams-01.yml. Only what is specific to this server.
+server_id: 101
+ocserv_domain: vpn-ams-01.example.com
+protocols: [openconnect, wireguard, dns]
+singbox_nodes:
+  - { proto: vless-reality, port: 443,  opts: "--sni www.example.org" }
+  - { proto: hysteria2,     port: 8443, opts: "--obfs" }

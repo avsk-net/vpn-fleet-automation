@@ -1,0 +1,39 @@
+# ---------------------------------------------------------------------------
+# Fleet-wide defaults. Override per host in host_vars/<host>.yml.
+# fleet does not contain any installer: it drives YOUR installer bundle,
+# which must follow the small contract described in docs/INSTALLER-CONTRACT.md.
+# ---------------------------------------------------------------------------
+
+# Local folder holding your installer bundle (shipped as-is to the servers).
+installer_src: "{{ lookup('env', 'FLEET_INSTALLER_SRC') | default(playbook_dir ~ '/../installer', true) }}"
+remote_installer_dir: /opt/vpn-installer
+
+# Full-stack provisioning: script inside the bundle + its arguments (rendered per host).
+provision_script: provision.sh
+provision_args: >-
+  --server-id {{ server_id }}
+  --protocols {{ protocols | join(',') }}
+  --domain {{ ocserv_domain | default('') | quote }}
+  --email {{ le_email | quote }}
+provision_timeout: 2400
+protocols: [openconnect, wireguard, openvpn, dns]
+
+# Certificate change script inside the bundle: called as <script> <email> <domain>
+cert_script: cert.sh
+cert_require_dns: true            # domain must resolve to the server (HTTP-01)
+le_email: "admin@example.com"
+
+# sing-box management CLI (any tool exposing version/params/show-master/doctor + subcommands)
+singbox_cli_src: "{{ installer_src }}/singbox/singbox-cli.sh"
+singbox_extra_files: []           # e.g. a pinned sing-box tarball shipped next to the CLI
+singbox_remote_dir: "{{ remote_installer_dir }}/singbox"
+singbox_nodes: []                 # [{proto, port, opts}] for `./fleet singbox-install`
+
+# Firewall: a flush-and-rebuild baseline script that sources drop-ins from this dir.
+firewall_baseline: /usr/local/sbin/firewall-baseline.sh
+firewall_dropin_dir: /etc/firewall.d
+
+# Services checked by `health` (only when enabled on the host)
+health_services: [ocserv, sing-box, dnsmasq, sniproxy, nginx]
+
+# Telegram alert for health runs (optional): export FLEET_TG_TOKEN / FLEET_TG_CHAT

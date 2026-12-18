@@ -1,0 +1,8 @@
+all:
+  children:
+    vpn:
+      hosts:
+        fleet-lab: { ansible_connection: community.docker.docker, ansible_user: root }
+    test:
+      hosts:
+        fleet-lab:

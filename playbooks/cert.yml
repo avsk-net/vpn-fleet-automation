@@ -1,0 +1,31 @@
+# Change the ocserv TLS certificate on selected servers via your installer's cert script.
+#   ./fleet cert <limit>                       (domain from host_vars ocserv_domain)
+#   ./fleet cert vpn-ams-01 new.example.com
+- name: ocserv certificate
+  hosts: "{{ target }}"
+  gather_facts: false
+  become: true
+  serial: "{{ batch | default('25%') }}"
+  tasks:
+    - ansible.builtin.assert:
+        that: [ocserv_domain is defined]
+        fail_msg: "Set ocserv_domain (host_vars or as argument)"
+    - name: Domain must resolve to this server (HTTP-01)
+      when: cert_require_dns | bool
+      ansible.builtin.shell: "getent ahostsv4 {{ ocserv_domain }} | awk '{print $1}' | sort -u"
+      register: dns
+      check_mode: false
+      changed_when: false
+      failed_when: ansible_host not in dns.stdout_lines
+    - ansible.builtin.include_tasks: ../tasks/push_installer.yml
+    - ansible.builtin.include_tasks: ../tasks/detached_run.yml
+      vars:
+        run_name: cert
+        run_timeout: 600
+        run_cmd: "{{ remote_installer_dir }}/{{ cert_script }} {{ le_email | quote }} {{ ocserv_domain | quote }}"
+    - name: Verify ocserv now uses a cert for the new domain
+      ansible.builtin.shell: |
+        c=$(awk -F= '/^server-cert/{gsub(/ /,"",$2);print $2}' /etc/ocserv/ocserv.conf | head -1)
+        echo "$c"; grep -q "/{{ ocserv_domain }}/" <<<"$c" && systemctl is-active ocserv
+      args: { executable: /bin/bash }
+      changed_when: false

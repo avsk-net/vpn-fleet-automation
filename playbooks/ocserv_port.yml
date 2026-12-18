@@ -1,0 +1,104 @@
+# Change the ocserv port and everything that depends on it, with automatic rollback.
+#   ./fleet ocserv-port <limit> <new_port>
+# Touches: ocserv.conf tcp-port (+ udp-port if enabled), nginx stream upstream (4437 -> ocserv),
+#          firewall: live rule + a drop-in in firewall_dropin_dir, so the baseline script keeps
+#          it on every rebuild. The baseline is NOT edited and NOT re-run, so per-user SNAT and
+#          other live rules are never flushed.
+- name: ocserv port
+  hosts: "{{ target }}"
+  gather_facts: false
+  become: true
+  serial: "{{ batch | default('20%') }}"
+  max_fail_percentage: 10
+  vars:
+    new_port: "{{ ocserv_port | int }}"
+    dropin: "{{ firewall_dropin_dir }}/50-fleet-ocserv.conf"
+  tasks:
+    - name: Valid port
+      ansible.builtin.assert:
+        that: [new_port | int >= 1, new_port | int <= 65535]
+        fail_msg: "ocserv_port must be 1-65535"
+
+    - name: Current port
+      ansible.builtin.shell: awk -F= '/^tcp-port/{gsub(/ /,"",$2);print $2}' /etc/ocserv/ocserv.conf
+      register: cur
+      check_mode: false
+      changed_when: false
+      failed_when: cur.stdout == ''
+
+    - name: Nothing to do
+      ansible.builtin.meta: end_host
+      when: cur.stdout | int == new_port | int
+
+    - name: New port must be free
+      ansible.builtin.shell: "! ss -lntuH | awk '{print $5}' | grep -qE ':{{ new_port }}$'"
+      changed_when: false
+      check_mode: false
+
+    - name: Change, verify, or roll back
+      block:
+        - name: Back up
+          ansible.builtin.shell: |
+            set -e
+            B=/root/fleet-backup/ocserv-port-$(date +%Y%m%d-%H%M%S); mkdir -p $B
+            cp -a /etc/ocserv/ocserv.conf $B/
+            cp -a /etc/nginx $B/nginx
+            [ -f {{ dropin }} ] && cp -a {{ dropin }} $B/ || true
+            iptables-save > $B/rules.v4
+            echo $B
+          register: bk
+
+        - name: ocserv.conf tcp-port / udp-port
+          ansible.builtin.replace:
+            path: /etc/ocserv/ocserv.conf
+            regexp: '^(tcp-port|udp-port)(\s*=\s*){{ cur.stdout }}\s*$'
+            replace: '\g<1>\g<2>{{ new_port }}'
+
+        - name: nginx stream upstream that points at the old ocserv port
+          ansible.builtin.shell: |
+            f=$(grep -rlE "127\.0\.0\.1:{{ cur.stdout }};" /etc/nginx 2>/dev/null) || exit 0
+            sed -i "s/127\.0\.0\.1:{{ cur.stdout }};/127.0.0.1:{{ new_port }};/" $f && echo "updated $f"
+            nginx -t
+          register: ngx
+          changed_when: "'updated' in ngx.stdout"
+
+        - name: Drop-in dir (older installs predate it)
+          ansible.builtin.file: { path: "{{ firewall_dropin_dir }}", state: directory, mode: '0755' }
+
+        - name: Firewall drop-in (read by the baseline script on every rebuild)
+          ansible.builtin.copy:
+            dest: "{{ dropin }}"
+            content: |
+              # managed by fleet (ocserv_port.yml) - ocserv port
+              FW_TCP_PORTS="$FW_TCP_PORTS {{ new_port }}"
+              FW_UDP_PORTS="$FW_UDP_PORTS {{ new_port }}"
+
+        - name: Firewall live (insert before the final REJECT, no flush)
+          ansible.builtin.shell: |
+            for p in tcp udp; do
+              iptables -C INPUT -p $p -m $p --dport {{ new_port }} -j ACCEPT 2>/dev/null || \
+                iptables -I INPUT 3 -p $p -m $p --dport {{ new_port }} -j ACCEPT
+            done
+            iptables-save > /etc/iptables/rules.v4 2>/dev/null || service iptables save 2>/dev/null || true
+
+        - name: Restart ocserv, reload nginx
+          ansible.builtin.shell: systemctl restart ocserv && (systemctl is-active --quiet nginx && systemctl reload nginx || true)
+
+        - name: ocserv listening on the new port
+          ansible.builtin.wait_for: { port: "{{ new_port | int }}", timeout: 30 }
+
+      rescue:
+        - name: ROLLBACK - restore files and restart
+          ansible.builtin.shell: |
+            B={{ bk.stdout }}
+            cp -a $B/ocserv.conf /etc/ocserv/ocserv.conf
+            cp -a $B/nginx/. /etc/nginx/
+            [ -f $B/$(basename {{ dropin }}) ] && cp -a $B/$(basename {{ dropin }}) {{ dropin }} || rm -f {{ dropin }}
+            systemctl restart ocserv; systemctl reload nginx 2>/dev/null || true
+          when: bk.stdout is defined
+        - ansible.builtin.fail:
+            msg: "Port change failed on {{ inventory_hostname }} and was rolled back (still on {{ cur.stdout }})."
+
+    - name: Remind about clients
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }}: ocserv {{ cur.stdout }} -> {{ new_port }}. Update the port in your client distribution. A port opened by the baseline stays open."

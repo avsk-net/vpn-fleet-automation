@@ -1,0 +1,19 @@
+# Test-only values: point fleet at the stub installer in tests/fixtures.
+installer_src: "{{ playbook_dir }}/../tests/fixtures/installer"
+remote_installer_dir: /opt/vpn-installer
+provision_script: provision.sh
+provision_args: "--server-id {{ server_id }} --protocols {{ protocols | join(',') }} --domain {{ ocserv_domain | default('') }}"
+provision_timeout: 300
+protocols: [openconnect]
+server_id: 1
+ocserv_domain: lab.example.com
+cert_script: cert.sh
+cert_require_dns: false
+le_email: admin@example.com
+singbox_cli_src: "{{ installer_src }}/singbox/singbox-cli.sh"
+singbox_extra_files: []
+singbox_remote_dir: "{{ remote_installer_dir }}/singbox"
+singbox_nodes: [{ proto: vless-reality, port: 4048, opts: "--sni www.example.org" }]
+firewall_baseline: /usr/local/sbin/firewall-baseline.sh
+firewall_dropin_dir: /etc/firewall.d
+health_services: [ocserv, nginx]

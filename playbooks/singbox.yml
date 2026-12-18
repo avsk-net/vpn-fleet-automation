@@ -1,0 +1,57 @@
+# Drives your sing-box management CLI (it owns config, firewall, backups, rollback).
+# fleet adds: targeting, keeping the CLI in sync with the local copy, batching,
+# and pulling state + client files back.
+#
+#   ./fleet singbox <limit> <subcommand...>     e.g. rotate vless-reality-443 --port 8443 | set-mtu 1400 all | doctor
+#   ./fleet singbox-install <limit>             install host_vars singbox_nodes not yet present
+- name: sing-box
+  hosts: "{{ target }}"
+  gather_facts: false
+  become: true
+  serial: "{{ batch | default('20%') }}"
+  max_fail_percentage: 10
+  vars:
+    sb: "bash {{ singbox_remote_dir }}/singbox-cli.sh"
+    mode: "{{ sb_mode | default('cmd') }}"     # cmd | install
+  tasks:
+    - name: CLI on server vs local copy
+      ansible.builtin.stat: { path: "{{ singbox_remote_dir }}/singbox-cli.sh", checksum_algorithm: sha256 }
+      register: remote_cli
+    - name: Sync CLI (+ extra files) when it differs from the local copy
+      when: not remote_cli.stat.exists or remote_cli.stat.checksum != lookup('pipe', 'sha256sum ' ~ singbox_cli_src | quote ~ ' | cut -d" " -f1')
+      block:
+        - ansible.builtin.file: { path: "{{ singbox_remote_dir }}", state: directory, mode: "0700" }
+        - ansible.builtin.copy:
+            src: "{{ item }}"
+            dest: "{{ singbox_remote_dir }}/{{ 'singbox-cli.sh' if item == singbox_cli_src else item | basename }}"
+            mode: "0755"
+          loop: "{{ [singbox_cli_src] + singbox_extra_files }}"
+
+    - name: Run subcommand
+      when: mode == 'cmd'
+      ansible.builtin.include_tasks: ../tasks/detached_run.yml
+      vars:
+        run_name: singbox
+        run_timeout: 900
+        run_cmd: "{{ sb }} {{ sb_args }}"
+
+    - name: Install missing nodes from host_vars singbox_nodes
+      when: mode == 'install'
+      block:
+        - name: Current nodes
+          ansible.builtin.shell: "{{ sb }} params 2>/dev/null || echo '{}'"
+          register: params
+          check_mode: false
+          changed_when: false
+        - name: Install each missing node
+          ansible.builtin.include_tasks: ../tasks/detached_run.yml
+          vars:
+            run_name: "singbox-install-{{ node.proto }}-{{ node.port }}"
+            run_timeout: 900
+            run_cmd: "{{ sb }} install {{ node.proto }} {{ node.port }} {{ node.opts | default('') }}"
+          loop: "{{ singbox_nodes }}"
+          loop_control: { loop_var: node }
+          when: (node.port | string) not in params.stdout
+
+    - name: Pull state + master client file back to the control machine
+      ansible.builtin.import_tasks: ../tasks/singbox_collect.yml

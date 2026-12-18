@@ -1,0 +1,23 @@
+# Any command or local script on many servers, in batches, logged on each server.
+#   ./fleet run    <limit> 'occtl show users | wc -l'
+#   ./fleet script <limit> ./fixes/patch.sh [args...]
+- name: Run
+  hosts: "{{ target }}"
+  gather_facts: false
+  become: true
+  serial: "{{ batch | default('100%') }}"
+  tasks:
+    - name: Script dir
+      when: run_script is defined
+      ansible.builtin.file: { path: /root/fleet-scripts, state: directory, mode: '0700' }
+    - name: Push script
+      when: run_script is defined
+      ansible.builtin.copy:
+        src: "{{ run_script }}"
+        dest: "/root/fleet-scripts/{{ run_script | basename }}"
+        mode: "0755"
+    - ansible.builtin.include_tasks: ../tasks/detached_run.yml
+      vars:
+        run_name: "{{ 'script-' ~ (run_script | basename | regex_replace('[^A-Za-z0-9]', '_')) if run_script is defined else 'cmd' }}"
+        run_timeout: "{{ timeout | default(600) }}"
+        run_cmd: "{{ ('/root/fleet-scripts/' ~ (run_script | basename) ~ ' ' ~ (run_args | default(''))) if run_script is defined else run_command }}"

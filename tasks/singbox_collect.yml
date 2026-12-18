@@ -1,0 +1,14 @@
+- name: Read params + master client
+  ansible.builtin.shell: |
+    {{ sb }} params 2>/dev/null > /tmp/.fleet-sb-params.json || true
+    {{ sb }} show-master 2>/dev/null > /tmp/.fleet-sb-master.json || true
+  changed_when: false
+  failed_when: false
+  check_mode: false
+- name: Fetch
+  ansible.builtin.fetch:
+    src: "/tmp/.fleet-sb-{{ item }}.json"
+    dest: "{{ playbook_dir }}/../out/singbox/{{ inventory_hostname }}/{{ item }}.json"
+    flat: true
+    fail_on_missing: false
+  loop: [params, master]
